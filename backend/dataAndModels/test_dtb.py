@@ -1,16 +1,5 @@
-import pymysql
 from fastapi import APIRouter
 from backend.dataAndModels.candidates_table import insert_candidates as insert
-
-conn = pymysql.connect(
-    host="127.0.0.1",
-    user="root",
-    password="tPhan186@",
-    database="HireSmart",
-    ssl_disabled=True,
-)
-
-print("Kết nối thành công!")
 
 router = APIRouter()
 
@@ -43,6 +32,8 @@ async def insert_test():
             # job_id: có thể là int hoặc numeric string; nếu DB không cho NULL, gửi giá trị hợp lệ
             "job_id": 1
         }
-        insert(conn, test_candidate)
+        # call insert without a DB connection so the function will create a session
+        result = insert(test_candidate)
+        return result
     except Exception as e:
         return {"status": "error", "message": str(e)}

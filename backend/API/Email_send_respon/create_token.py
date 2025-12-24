@@ -15,7 +15,11 @@ from backend.dataAndModels.config import DATABASE_URL
 
 engine = create_engine(DATABASE_URL)
 metadata = MetaData()
-metadata.reflect(bind=engine)
+try:
+    metadata.reflect(bind=engine)
+except Exception as e:
+    import logging
+    logging.warning("Database reflect failed in create_token: %s", e)
 
 
 # ==============================

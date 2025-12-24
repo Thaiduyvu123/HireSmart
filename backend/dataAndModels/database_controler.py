@@ -5,7 +5,7 @@ from sqlalchemy.orm import sessionmaker, Session
 
 #   mysql+pymysql://<username>:<password>@<host>:<port>/<database_name>
 DB_USER = "root"                # 🧑‍💻 Tên user MySQL
-DB_PASSWORD = "tPhan186%40"          # 🔑 Mật khẩu MySQL
+DB_PASSWORD = "123456"          # 🔑 Mật khẩu MySQL
 DB_HOST = "localhost"           # 🖥️  Địa chỉ server (hoặc IP)
 DB_PORT = "3306"                # 🌐 Cổng mặc định của MySQL
 DB_NAME = "HireSmart"  # 📂 Tên cơ sở dữ liệu bạn đã có
@@ -17,7 +17,11 @@ engine = create_engine(DATABASE_URL)
 
 
 metadata = MetaData()
-metadata.reflect(bind=engine)  # 🔍 Tự động tải cấu trúc tất cả bảng có sẵn
+try:
+    metadata.reflect(bind=engine)  # 🔍 Tự động tải cấu trúc tất cả bảng có sẵn
+except Exception as e:
+    import logging
+    logging.warning("Database reflect failed in database_controler: %s", e)
 
 id_user = 2
 action = "edit text"
@@ -76,11 +80,16 @@ def root():
     return {"database": DB_NAME, "tables": list(metadata.tables.keys())}
 
 
-datatable = metadata.tables["candidates"]  # ⚠️ Đổi tên bảng ở đây
-print( "candidates tables: \n")  # In ra tên các cột của bảng
-conn = engine.connect()
-for row in conn.execute(select(datatable.c.id,datatable.c.full_name,datatable.c.phone)).fetchall():
-    print(row)
+if "candidates" in metadata.tables:
+    datatable = metadata.tables["candidates"]  # ⚠️ Đổi tên bảng ở đây
+    print("candidates tables: \n")  # In ra tên các cột của bảng
+    try:
+        conn = engine.connect()
+        for row in conn.execute(select(datatable.c.id, datatable.c.full_name, datatable.c.phone)).fetchall():
+            print(row)
+    except Exception:
+        # Ignore runtime DB access errors during import
+        pass
 
 
 

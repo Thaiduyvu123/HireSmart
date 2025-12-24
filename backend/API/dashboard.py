@@ -20,7 +20,11 @@ from backend.API.Email_send_respon.create_token import (
 engine = create_engine(DATABASE_URL, echo=True)
 
 metadata = MetaData()
-metadata.reflect(bind=engine)  # 🔍 Tự động tải cấu trúc tất cả bảng có sẵn
+try:
+    metadata.reflect(bind=engine)
+except Exception as e:
+    import logging
+    logging.warning("Database reflect failed in dashboard: %s", e)
 
 # Sửa đường dẫn template — tính từ file dashboard.py hiện tại
 BASE_DIR = Path(__file__).resolve().parent.parent.parent

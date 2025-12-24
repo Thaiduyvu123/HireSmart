@@ -1,0 +1,271 @@
+from fastapi import APIRouter, UploadFile, File, Form, Depends, Request
+from sqlalchemy.orm import Session
+from fastapi.staticfiles import StaticFiles
+import httpx, json, re, pdfplumber, base64, os
+from PIL import Image
+import pytesseract
+import docx2txt
+from io import BytesIO
+from rapidfuzz import process
+import backend.API.getcandidate as g
+from backend.dataAndModels.config import get_db
+from backend.API.getcandidate import print_candidate
+from backend.dataAndModels.candidates_table import insert_candidates as insert 
+import logging
+import requests
+
+router = APIRouter()
+
+CSV_FILE = os.path.join(os.path.dirname(__file__), "..", "results", "demo_data.csv")
+
+# Static
+static_dir = os.path.dirname(os.path.abspath(__file__))
+router.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+GEMINI_API_KEY = os.getenv(
+    "GEMINI_API_KEY",
+    "AIzaSyDigUC7KifbZTvp9DJvYeRrHpwIkKlkNCE"
+)
+GEMINI_API_URL = (
+    # f"https://generativelanguage.googleapis.com/v1beta/models/"
+    # f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+    
+    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+)
+
+def clean_text(text) -> str:
+    """Làm sạch chuỗi, xử lý cả list/dict."""
+    if text is None:
+        return ""
+    if isinstance(text, list):
+        text = " ".join(str(x) for x in text)
+    elif isinstance(text, dict):
+        text = json.dumps(text, ensure_ascii=False)
+    text = str(text)
+    text = text.replace("\\n", " ").replace("\n", " ")
+    text = re.sub(r"\s+", " ", text)
+    # Xóa khoảng trắng thừa trước dấu câu, giữ 1 khoảng trắng sau dấu chấm
+    text = re.sub(r"\s+([.,;:!?])", r"\1", text)
+    text = re.sub(r"([.,;:!?])(?=\S)", r"\1 ", text)
+    return text.strip()
+
+def deduplicate_fields(record: dict) -> dict:
+    """Loại bỏ lặp trong các trường text dài (education, skills, v.v.)"""
+    for key, value in record.items():
+        if isinstance(value, str) and len(value) > 20:
+            parts = re.split(r"[.\n]", value)
+            seen = set()
+            result = []
+            for p in parts:
+                p = clean_text(p)
+                if p and p not in seen:
+                    seen.add(p)
+                    result.append(p)
+            record[key] = ". ".join(result)
+    return record
+
+def fix_email_format(email: str) -> str:
+    """Chỉnh sửa các lỗi thường gặp trong email do OCR."""
+    if not email:
+        return ""
+    email = email.strip().replace(" ", "").replace("..", ".")
+    email = email.replace("gmaicom", "gmail.com").replace("gmai.com", "gmail.com")
+    email = re.sub(r"(@[A-Za-z0-9.-]+)\.$", r"\1", email)
+
+    if re.match(r".+@.+\.[a-zA-Z]{2,}$", email) is None and not email.endswith(".com"):
+        email += ".com"
+    match = re.search(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', email)
+    return match.group(0) if match else ""
+
+def ensure_sentence_end(text: str) -> str:
+    """Bổ sung dấu chấm cuối nếu thiếu"""
+    if text and not re.search(r"[.?!]$", text):
+        return text + "."
+    return text
+
+
+KNOWN_SKILLS = [
+    "Laravel Framework", "Back End", "Bootstrap", "React", "Vue.js",
+    "Machine Learning", "Big Data", "PHP", "Node.js",
+    "Microsoft Word", "Microsoft Excel", "Digital Illustration",
+    "Typography", "Branding and Identity Design"
+]
+
+def clean_skills_text(raw_text: str) -> str:
+    """Chuẩn hóa danh sách kỹ năng, sửa lỗi OCR nhẹ & chuẩn format."""
+    if not raw_text:
+        return ""
+    parts = re.split(r"[,\n;]+", raw_text)
+    cleaned_skills = []
+    for p in parts:
+        skill = p.strip()
+        if not skill:
+            continue
+        match, score, _ = process.extractOne(skill, KNOWN_SKILLS)
+        cleaned_skills.append(match if score > 70 else skill)
+    # Loại trùng lặp, giữ thứ tự
+    seen = set()
+    final = []
+    for s in cleaned_skills:
+        if s not in seen:
+            seen.add(s)
+            final.append(s)
+    return ", ".join(final)
+
+# ==========================
+# Gọi Gemini API để trích xuất CV
+# ==========================
+async def extract_cv_with_gemini(full_text: str = "", file_bytes: bytes | None = None, mime_type: str = None) -> dict:
+    system_instruction = """Bạn là trợ lý trích xuất thông tin từ CV chuyên nghiệp. 
+Hãy phân tích hình ảnh/văn bản và trả về đúng JSON, KHÔNG có giải thích. 
+Các trường bắt buộc (nếu không có thì để "n/a"):
+- address, hard_skills, soft_skills, activities, certificates, tools, cv_summary.
+- experience: Các công việc cách nhau bằng dấu |. Định dạng: "Thời gian | Công ty | Vị trí | Mô tả".
+- education: Các mốc học vấn cách nhau bằng dấu |. Định dạng: "Thời gian | Trường | Bằng cấp".
+"""
+
+    # Chuẩn bị phần nội dung gửi đi
+    parts = []
+    
+    # Nếu có file bytes (đặc biệt quan trọng với PDF scan/ảnh), gửi trực tiếp cho Gemini "nhìn"
+    if file_bytes and mime_type:
+        parts.append({
+            "inlineData": {
+                "mimeType": mime_type,
+                "data": base64.b64encode(file_bytes).decode("utf-8")
+            }
+        })
+    
+    # Thêm câu lệnh và văn bản (nếu có)
+    prompt_content = f"{system_instruction}\n\nNội dung văn bản (nếu có): {full_text}"
+    parts.append({"text": prompt_content})
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.1 # Để kết quả ổn định hơn
+        }
+    }
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(GEMINI_API_URL, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        
+    try:
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        return json.loads(raw_text)
+    except Exception as e:
+        print(f"Parsing error: {e}")
+        return {}
+
+
+def extract_with_regex(full_text: str) -> dict:
+    email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", full_text)
+    phone_match = re.search(r"(?:\+?84|0)(?:\s|\.)?(?:\d{3})(?:\s|\.)?\d{3}(?:\s|\.)?\d{3,4}", full_text)
+    first_lines = [ln.strip() for ln in full_text.splitlines()[:10] if ln.strip()]
+    for ln in first_lines:
+        if (email_match and email_match.group(0) in ln) or (phone_match and phone_match.group(0) in ln):
+            continue
+        if 2 <= len(ln.split()) <= 6 and re.search(r"[A-Za-zÀ-ỹ]", ln):
+            name = ln
+            break
+    return {
+        "full_name": name if 'full_name' in locals() else "",
+        "email": email_match.group(0) if email_match else "",
+        "phone": phone_match.group(0) if phone_match else ""
+    }
+
+
+def normalize_phone_number(phone: str) -> str:
+    # Bỏ tất cả ký tự không phải số
+    digits = re.sub(r'\D', '', phone)
+
+    # Chuẩn hóa đầu số theo quy ước Việt Nam
+    if digits.startswith("84"):
+        digits = "0" + digits[2:]
+    elif digits.startswith("0"):
+        pass  # giữ nguyên
+    else:
+        # Trường hợp số không có 0 hoặc 84 ở đầu → tự thêm số 0
+        # Bạn có thể thay đổi logic tùy nhu cầu
+        digits = "0" + digits
+
+    return digits
+
+
+@router.post("/upload_cv")
+async def upload_cv(
+    fullName: str = Form(...),
+    email: str = Form(...),
+    phone: str = Form(...),
+    position: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    # 1. Trích xuất text bằng pdfplumber (hoặc OCR/Docx)
+    filename = file.filename
+    file_bytes = await file.read()
+    mime_type = file.content_type
+    text_content = ""
+
+    if filename.lower().endswith(".pdf"):
+        with pdfplumber.open(BytesIO(file_bytes)) as pdf:
+            text_content = "\n".join([page.extract_text() or "" for page in pdf.pages])
+    # ... (Các logic xử lý OCR hoặc Docx giữ nguyên như cũ)
+
+    # 2. Gọi Gemini xử lý
+    try:
+        parsed_info = await extract_cv_with_gemini(clean_text(text_content), file_bytes, mime_type)
+    except Exception as e:
+        logging.error(f"Gemini Error: {e}")
+        parsed_info = {}
+
+    # 3. Tạo record tổng hợp theo đúng thứ tự bạn muốn
+    record = {
+        "filename": filename,
+        "file_size": len(file_bytes),
+        "mimetype": mime_type,
+        "filedata": base64.b64encode(file_bytes).decode("utf-8"),
+        "cv_summary": parsed_info.get("cv_summary", "n/a"),
+        "full_name": fullName,
+        "email": email,
+        "phone": normalize_phone_number(phone),
+        "address": parsed_info.get("address", "n/a"),
+        "experience": parsed_info.get("experience", "n/a"),
+        "education": parsed_info.get("education", "n/a"),
+        "hard_skills": parsed_info.get("hard_skills", "n/a"),
+        "soft_skills": parsed_info.get("soft_skills", "n/a"),
+        "activities": parsed_info.get("activities", "n/a"),
+        "certificates": parsed_info.get("certificates", "n/a"),
+        "tools": parsed_info.get("tools", "n/a"),
+        "position": position
+    }
+
+    # 4. Lưu vào Database
+    try:
+        insert(record, db)
+    except Exception as e:
+        logging.error(f"DB Insert Error: {e}")
+
+    # 5. GHI VÀO FILE demo_data.csv (CHỖ CẦN THÊM)
+    try:
+        os.makedirs(os.path.dirname(CSV_FILE), exist_ok=True)
+        with open(CSV_FILE, "a", encoding="utf-8") as f:
+            for key, value in record.items():
+                # Giữ nguyên giá trị filedata (không replace \n) để chuỗi base64 không lỗi
+                if key == "filedata":
+                    f.write(f"{key}: {value}\n")
+                else:
+                    # Các trường khác thì làm sạch dấu xuống dòng
+                    val_clean = str(value).replace("\n", " ").strip()
+                    f.write(f"{key}: {val_clean}\n")
+            f.write("\n" + "="*50 + "\n\n")
+    except Exception as e:
+        print(f"File writing error: {e}")
+
+    return {
+        "message": "Nộp đơn thành công",
+        "parsed": record
+    }

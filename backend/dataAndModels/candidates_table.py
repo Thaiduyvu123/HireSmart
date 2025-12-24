@@ -12,7 +12,13 @@ import traceback
 from typing import Dict
 
 
-metadata.reflect(bind=engine)
+try:
+    metadata.reflect(bind=engine)
+except Exception as e:
+    # If DB is unreachable at import time (bad credentials / server down),
+    # don't crash the whole application -- log and continue. The code that
+    # inserts records will raise a clear error if the table is missing.
+    logging.warning("Database reflect failed at import: %s", e)
 
 def extract_programming_languages(cv_or_text):
     # Accept dicts with common fields, else use the string directly

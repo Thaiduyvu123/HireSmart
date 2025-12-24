@@ -82,3 +82,13 @@ async def read_root():
         with open(index_path, 'r', encoding='utf-8') as f:
             return f.read()
     return HTMLResponse("<pre>API is running. Visit /Recruitment.html to start.</pre>")
+
+
+# Serve any single-page HTML files placed directly under frontend/html as /<name>.html
+@app.get("/{page}.html", response_class=HTMLResponse)
+async def serve_page(page: str):
+    page_path = FRONTEND_DIR / "html" / f"{page}.html"
+    if page_path.exists():
+        with open(page_path, 'r', encoding='utf-8') as f:
+            return f.read()
+    raise HTTPException(status_code=404, detail="Page not found")

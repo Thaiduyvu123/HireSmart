@@ -657,49 +657,38 @@ nav {
     // LOAD JOBS FROM API
     // ============================================================================
     
-    async function loadJobsFromAPI() {
+   async function loadPositionsDropdown() {
         try {
-            const response = await fetch('/api/jobs?active_only=true');
+            const response = await fetch('http://127.0.0.1:8000/api/jobs?active_only=true');
             const data = await response.json();
 
             if (!data.data || !Array.isArray(data.data)) return;
 
-            const container = document.getElementById('jobListContainer');
-            if (!container) return;
+            const select = document.getElementById('position');
+            if (!select) return;
 
-            // Clear existing items except first h2
-            const h2 = container.querySelector('h2');
-            container.innerHTML = '';
-            container.appendChild(h2);
+            // Clear default option
+            select.innerHTML = '<option value="">-- Chọn vị trí --</option>';
 
-            // Add jobs from API
+            // Add jobs as options
             data.data.forEach(job => {
-                const div = document.createElement('div');
-                div.className = 'job-item';
-                const salaryText = job.salary_min && job.salary_max 
-                    ? `${job.salary_min.toLocaleString()} - ${job.salary_max.toLocaleString()} ${job.currency || 'VND'}` 
-                    : 'Thỏa thuận';
-                
-                div.innerHTML = `
-                    <h3>💼 ${job.job_title}</h3>
-                    <p>📍 ${job.location} | 💰 Lương: ${salaryText} | ⏰ ${job.employment_type}</p>
-                    <button class="view-jd-btn" onclick="showJobDetail(${job.id})">Xem mô tả công việc</button>
-                `;
-                container.appendChild(div);
+                const option = document.createElement('option');
+                option.value = job.id; // Store job_id as value
+                option.textContent = job.job_title; // Show job_title
+                select.appendChild(option);
             });
 
-            // Add a note if no jobs
+            // Show message if no jobs
             if (data.data.length === 0) {
-                const note = document.createElement('p');
-                note.textContent = 'Hiện tại không có vị trí tuyển dụng. Vui lòng kiểm tra lại sau.';
-                note.style.textAlign = 'center';
-                note.style.color = '#999';
-                container.appendChild(note);
+                select.innerHTML = '<option value="">Hiện tại không có vị trí tuyển dụng</option>';
             }
 
         } catch (error) {
-            console.error('Failed to load jobs from API:', error);
-            // Fall back to default rendering
+            console.error('Failed to load positions:', error);
+            const select = document.getElementById('position');
+            if (select) {
+                select.innerHTML = '<option value="">Lỗi tải vị trí</option>';
+            }
         }
     }
 
@@ -983,12 +972,17 @@ nav {
                 }
 
                 const formData = new FormData();
-                formData.append('fullName', fullName);
-                formData.append('email', email);
-                formData.append('phone', phone);
-                formData.append('position', positionText);
-                formData.append('fileName', file.name);
-                formData.append('file', file);
+            formData.append('fullName', fullName);
+            formData.append('email', email);
+            formData.append('phone', phone);
+            formData.append('position', positionText); // Đảm bảo positionText là chuỗi (ví dụ: "Senior Backend Developer")
+
+            // LƯU Ý: Bạn đang dư trường 'fileName'. 
+            // FastAPI sẽ tự lấy tên file từ object 'file', bạn không cần append thêm 'fileName' 
+            // trừ khi Backend có tham số nhận nó.
+            // formData.append('fileName', file.name); <-- Có thể bỏ hoặc giữ nếu Backend cần
+
+            formData.append('file', file);
 
                 const baseUrl = window.location.origin.includes('8000') ? window.location.origin : 'http://127.0.0.1:8000';
 

@@ -424,7 +424,11 @@ logger = logging.getLogger(__name__)
 
 # Setup database
 metadata = MetaData()
-metadata.reflect(bind=engine)
+try:
+    metadata.reflect(bind=engine)
+except Exception as e:
+    import logging
+    logging.warning("Database reflect failed in job_routes: %s", e)
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -717,174 +721,168 @@ def get_job_detail(
     job_id: int,
     db: Session = Depends(get_db)
 ):
-    """
-    Lấy chi tiết 1 job kèm danh sách requirements và info blocks
-    
-    IMPROVEMENTS:
-    1. ✅ CHỈ lấy info blocks được gán cho job này (qua job_description_info)
-    2. ✅ Sort requirements theo priority DESC
-    3. ✅ Loại bỏ fields không cần (is_active, created_at)
-    4. ✅ Thêm currency, application_deadline, created_by_name
-    5. ✅ Better error handling
-    """
     try:
-        job_descriptions = metadata.tables["job_descriptions"]
-        requirement_for_job = metadata.tables["Requirement_for_job"]
-        job_categories = metadata.tables["job_categories"]
-        information_for_job = metadata.tables["Information_for_job"]
-        users = metadata.tables["users"]
-        
-        # Check if job_description_info exists
+        # ===== LOAD TABLES (SAFE) =====
+        job_descriptions = metadata.tables.get("job_descriptions")
+        job_categories = metadata.tables.get("job_categories")
+        requirement_for_job = metadata.tables.get("Requirement_for_job")
+        information_for_job = metadata.tables.get("Information_for_job")
+        users = metadata.tables.get("users")
         job_description_info = metadata.tables.get("job_description_info")
-        
-        # ===== QUERY 1: Get job details với thông tin HR =====
-        job_query = select(
-            job_descriptions.c.id,
-            job_descriptions.c.job_title,
-            job_descriptions.c.category_id,
-            job_descriptions.c.location,
-            job_descriptions.c.employment_type,
-            job_descriptions.c.salary_min,
-            job_descriptions.c.salary_max,
-            job_descriptions.c.currency,
-            job_descriptions.c.positions_open,
-            job_descriptions.c.current_applications,
-            job_descriptions.c.application_deadline,
-            job_categories.c.category_name,
-            users.c.full_name.label("created_by_name")
-        ).select_from(
-            job_descriptions
-        ).outerjoin(
-            job_categories,
-            job_descriptions.c.category_id == job_categories.c.id
-        ).outerjoin(
-            users,
-            job_descriptions.c.created_by == users.c.id
-        ).where(
-            job_descriptions.c.id == job_id,
-            job_descriptions.c.is_active == 1  # CHỈ lấy job đang active
+
+        if (
+            job_descriptions is None
+            or job_categories is None
+            or requirement_for_job is None
+            or information_for_job is None
+            or users is None
+        ):
+            raise HTTPException(
+                status_code=500,
+                detail="Database table mapping error"
+            )
+            
+
+        # ===== QUERY 1: JOB DETAIL =====
+        job_query = (
+            select(
+                job_descriptions.c.id,
+                job_descriptions.c.job_title,
+                job_descriptions.c.category_id,
+                job_descriptions.c.location,
+                job_descriptions.c.employment_type,
+                job_descriptions.c.salary_min,
+                job_descriptions.c.salary_max,
+                job_descriptions.c.currency,
+                job_descriptions.c.positions_open,
+                job_descriptions.c.current_applications,
+                job_descriptions.c.application_deadline,
+                job_categories.c.category_name,
+                users.c.full_name.label("created_by_name")
+            )
+            .select_from(job_descriptions)
+            .outerjoin(
+                job_categories,
+                job_descriptions.c.category_id == job_categories.c.id
+            )
+            .outerjoin(
+                users,
+                job_descriptions.c.created_by == users.c.id
+            )
+            .where(
+                job_descriptions.c.id == job_id,
+                job_descriptions.c.is_active.is_(True)  # ✅ FIX HERE
+            )
         )
-        
-        with engine.connect() as conn:
-            job_row = conn.execute(job_query).fetchone()
-        
+        job_row = db.execute(job_query).fetchone()
+
         if not job_row:
             raise HTTPException(
                 status_code=404,
                 detail={
                     "error": "Job not found",
-                    "message": f"No active job with ID {job_id}",
                     "job_id": job_id
                 }
             )
-        
-        # ===== QUERY 2: Get info blocks (CHỈ CỦA JOB NÀY) =====
+
+        # ===== QUERY 2: INFO BLOCKS =====
         job_info = {}
-        
+
         if job_description_info is not None:
-            # CÁCH MỚI: Chỉ lấy info được gán cho job này
-            info_query = select(
-                information_for_job.c.Info_title,
-                information_for_job.c.Info_description,
-                information_for_job.c.section,
-                job_description_info.c.sort_order
-            ).select_from(
-                information_for_job
-            ).join(
-                job_description_info,
-                information_for_job.c.id == job_description_info.c.info_id
-            ).where(
-                job_description_info.c.jd_id == job_id
-            ).order_by(
-                job_description_info.c.sort_order.asc()
+            info_query = (
+                select(
+                    information_for_job.c.Info_title,
+                    information_for_job.c.Info_description,
+                    information_for_job.c.section
+                )
+                .select_from(information_for_job)
+                .join(
+                    job_description_info,
+                    information_for_job.c.id == job_description_info.c.info_id
+                )
+                .where(job_description_info.c.jd_id == job_id
+                )
+                .order_by(
+                    job_description_info.c.sort_order.asc()
+                )
             )
-            
-            logger.info(f"Using job_description_info table for job {job_id}")
         else:
-            # FALLBACK: Nếu chưa có bảng job_description_info, lấy tất cả (cách cũ)
-            info_query = select(
-                information_for_job.c.Info_title,
-                information_for_job.c.Info_description,
-                information_for_job.c.section,
-                information_for_job.c.priority
-            ).order_by(
-                information_for_job.c.section,
-                information_for_job.c.priority.desc()
+            info_query = (
+                select(
+                    information_for_job.c.Info_title,
+                    information_for_job.c.Info_description,
+                    information_for_job.c.section
+                )
+                .order_by(
+                    information_for_job.c.section.asc()
+                )
             )
-            
-            logger.warning(f"job_description_info table not found, using all info blocks (fallback)")
-        
-        with engine.connect() as conn:
-            info_rows = conn.execute(info_query).fetchall()
-        
-        # Group by section
-        # IMPORTANT: Đổi tên section "requirements" → "responsibilities" để tránh nhầm lẫn
+
+        info_rows = db.execute(info_query).fetchall()
+
         for row in info_rows:
-            section = row[2]
-            
-            # Đổi tên section nếu là "requirements"
+            section = row.section
             if section == "requirements":
-                section = "responsibilities"  # hoặc "job_responsibilities"
-            
-            if section not in job_info:
-                job_info[section] = []
-            job_info[section].append({
-                "title": row[0],
-                "description": row[1]
+                section = "responsibilities"
+
+            job_info.setdefault(section, []).append({
+                "title": row.Info_title,
+                "description": row.Info_description
             })
-        
-        # ===== QUERY 3: Get requirements (SORTED BY PRIORITY) =====
-        req_query = select(
-            requirement_for_job.c.id,
-            requirement_for_job.c.title,
-            requirement_for_job.c.description,
-            requirement_for_job.c.priority
-        ).where(
-            requirement_for_job.c.job_categories_id == job_row[2]
-        ).order_by(
-            requirement_for_job.c.priority.desc(),  # ← THÊM SORT
-            requirement_for_job.c.id.asc()
+
+        # ===== QUERY 3: REQUIREMENTS (BY CATEGORY) =====
+        req_query = (
+            select(
+                requirement_for_job.c.id,
+                requirement_for_job.c.title,
+                requirement_for_job.c.description
+            )
+            .where(
+                requirement_for_job.c.job_categories_id == job_row.category_id
+            )
+            .order_by(
+                requirement_for_job.c.id.asc()
+            )
         )
-        
-        with engine.connect() as conn:
-            req_rows = conn.execute(req_query).fetchall()
-        
+
+        req_rows = db.execute(req_query).fetchall()
+
         requirements = [
             {
-                "id": r[0],
-                "title": r[1],
-                "description": r[2],
-                "priority": r[3] if len(r) > 3 else 0
+                "id": r.id,
+                "title": r.title,
+                "description": r.description
             }
             for r in req_rows
         ]
-        
+
         # ===== BUILD RESPONSE =====
         return {
             "status": "success",
             "data": {
-                "id": job_row[0],
-                "job_title": job_row[1],
-                "category_id": job_row[2],
-                "location": job_row[3],
-                "employment_type": job_row[4],
-                "salary_min": float(job_row[5]) if job_row[5] else None,
-                "salary_max": float(job_row[6]) if job_row[6] else None,
-                "currency": job_row[7] if job_row[7] else "VND",
-                "positions_open": job_row[8],
-                "current_applications": job_row[9],
-                "application_deadline": str(job_row[10]) if job_row[10] else None,
-                "category_name": job_row[11],
-                "created_by_name": job_row[12],
+                "id": job_row.id,
+                "job_title": job_row.job_title,
+                "category_id": job_row.category_id,
+                "location": job_row.location,
+                "employment_type": job_row.employment_type,
+                "salary_min": float(job_row.salary_min) if job_row.salary_min else None,
+                "salary_max": float(job_row.salary_max) if job_row.salary_max else None,
+                "currency": job_row.currency or "VND",
+                "positions_open": job_row.positions_open,
+                "current_applications": job_row.current_applications,
+                "application_deadline": str(job_row.application_deadline) if job_row.application_deadline else None,
+                "category_name": job_row.category_name,
+                "created_by_name": job_row.created_by_name,
                 "job_info": job_info,
                 "requirements": requirements
             }
         }
-        
+
+
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error fetching job {job_id}: {e}")
+        logger.exception("Job detail error")
         raise HTTPException(
             status_code=500,
             detail=f"Error fetching job details: {str(e)}"

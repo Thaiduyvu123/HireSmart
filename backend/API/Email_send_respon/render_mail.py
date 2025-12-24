@@ -28,15 +28,15 @@ TOKEN_FILE = Path(__file__).resolve().parents[2] / "results" / "candidate_with_t
 # ==============================
 engine = create_engine(DATABASE_URL)
 metadata = MetaData()
-metadata.reflect(bind=engine)
+try:
+    metadata.reflect(bind=engine)
+except Exception as e:
+    # Don't crash at import time if DB is unreachable; log and continue.
+    import logging
+    logging.warning("Database reflect failed in render_mail: %s", e)
 
 candidates_table = metadata.tables.get("candidates")
 email_templates_table = metadata.tables.get("email_templates")
-
-if candidates_table is None:
-    raise RuntimeError("Không tìm thấy bảng 'candidates' trong cơ sở dữ liệu.")
-if email_templates_table is None:
-    raise RuntimeError("Không tìm thấy bảng 'email_templates' trong cơ sở dữ liệu.")
 
 
 # ==============================

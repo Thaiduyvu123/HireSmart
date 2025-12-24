@@ -1,7 +1,24 @@
 import re
 from typing import Dict
 import os
-from langdetect import detect
+try:
+    from langdetect import detect
+except Exception:
+    # Fallback lightweight language detector when `langdetect` is not installed.
+    # Returns 'vi' for Vietnamese-like text, 'en' for mostly-ASCII text, or 'unknown'.
+    def detect(text: str) -> str:
+        if not text:
+            return 'unknown'
+        # quick check for common Vietnamese characters
+        if re.search(r'[đĐăâêơưáàảãạảắằẳẵấầẩẫậếềệẻẽẹốồổỗộớờởỡợ]', text):
+            return 'vi'
+        # estimate ASCII word ratio
+        words = re.findall(r"\w+", text)
+        if words:
+            ascii_ratio = sum(1 for w in words if all(ord(c) < 128 for c in w)) / len(words)
+            if ascii_ratio > 0.9:
+                return 'en'
+        return 'unknown'
 import json
 import concurrent.futures
 import logging
