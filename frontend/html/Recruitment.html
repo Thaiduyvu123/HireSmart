@@ -695,7 +695,7 @@ nav {
     // Show job detail in modal
     async function showJobDetail(jobId) {
         try {
-            const response = await fetch(`/api/jobs/${jobId}`);
+            const response = await fetch(`http://127.0.0.1:8000/api/jobs/${jobId}`);
             const data = await response.json();
 
             if (!data.data) return;

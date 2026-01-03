@@ -417,7 +417,7 @@ from datetime import datetime
 from decimal import Decimal
 import logging
 
-from backend.dataAndModels.config import DATABASE_URL, engine, get_db
+from backend.dataAndModels.config import DATABASE_URL, engine, get_db, SessionLocal
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -516,6 +516,175 @@ def parse_salary(salary_str: str) -> tuple:
             status_code=400,
             detail=f"Invalid salary format: {salary_str}. Use format like '100k' or '100-200k'"
         )
+
+
+def build_jd_full_from_db(job_id: int, db: Session | None = None) -> Dict[str, Any]:
+    """
+    Fetch a job description (JD) and related info blocks/requirements from the DB
+    and assemble a dict that follows the `jd_full` sample structure used by
+    `candidates_CV_Scoring.py`.
+
+    Behaviour / mapping rules:
+    - Info blocks linked to the JD via `job_description_info` are grouped by
+      their `section` value (lowercased) and concatenated.
+    - Category-level `Requirement_for_job` entries are used as fallbacks for
+      technical skills / tools when no info blocks exist.
+    - The function returns a dictionary with keys: `certificates`,
+      `experiences`, `technical_skills`, `soft_skills`, `tools_and_certificates`,
+      `similarity`.
+    """
+    job_descriptions = metadata.tables.get("job_descriptions")
+    information_for_job = metadata.tables.get("Information_for_job")
+    job_description_info = metadata.tables.get("job_description_info")
+    requirement_for_job = metadata.tables.get("Requirement_for_job")
+
+    if job_descriptions is None:
+        raise HTTPException(status_code=500, detail="job_descriptions table missing")
+
+    # If no job_id provided, return a minimal jd_full so scoring can proceed
+    if not job_id:
+        return {
+            "certificates": "",
+            "experiences": "",
+            "technical_skills": {"title": "", "requirements": "", "skills": ""},
+            "soft_skills": "",
+            "tools_and_certificates": {"requirements": ""},
+            "similarity": {"title": "", "requirements": ""},
+        }
+
+    # Ensure we have a DB session; create local if needed
+    created_local = False
+    if db is None:
+        db = SessionLocal()
+        created_local = True
+
+    try:
+        # Load job row
+        job_row = db.execute(
+        select(
+            job_descriptions.c.id,
+            job_descriptions.c.job_title,
+            job_descriptions.c.category_id,
+            job_descriptions.c.location,
+            job_descriptions.c.employment_type,
+        ).where(job_descriptions.c.id == job_id)
+        ).fetchone()
+
+        if not job_row:
+            raise HTTPException(status_code=404, detail=f"Job description {job_id} not found")
+
+        # Fetch linked info blocks (if job_description_info exists)
+        if information_for_job is None:
+            info_rows = []
+        else:
+            if job_description_info is not None:
+                info_query = (
+                    select(
+                        information_for_job.c.Info_title,
+                        information_for_job.c.Info_description,
+                        information_for_job.c.section,
+                    )
+                    .select_from(
+                        information_for_job.join(
+                            job_description_info, information_for_job.c.id == job_description_info.c.info_id
+                        )
+                    )
+                    .where(job_description_info.c.jd_id == job_id)
+                    .order_by(job_description_info.c.sort_order.asc())
+                )
+            else:
+                info_query = (
+                    select(
+                        information_for_job.c.Info_title,
+                        information_for_job.c.Info_description,
+                        information_for_job.c.section,
+                    )
+                    .order_by(information_for_job.c.priority.desc())
+                    .limit(50)
+                )
+
+            info_rows = db.execute(info_query).fetchall()
+
+        # Group info blocks by section
+        from collections import defaultdict
+
+        sections = defaultdict(list)
+        for row in info_rows:
+            title = (row[0] or "").strip()
+            desc = (row[1] or "").strip()
+            section = (row[2] or "").strip().lower()
+            sections[section].append({"title": title, "description": desc})
+
+        # Fetch category requirements (fallback)
+        category_reqs = []
+        if requirement_for_job is not None and job_row.category_id is not None:
+            req_q = select(requirement_for_job.c.title, requirement_for_job.c.description).where(
+                requirement_for_job.c.job_categories_id == job_row.category_id
+            ).order_by(requirement_for_job.c.id.asc())
+            req_rows = db.execute(req_q).fetchall()
+            for r in req_rows:
+                category_reqs.append({"title": (r[0] or "").strip(), "description": (r[1] or "").strip()})
+
+        def join_items(list_of_items):
+            parts = []
+            for it in list_of_items:
+                if it.get("description"):
+                    parts.append(f"{it.get('title')}: {it.get('description')}")
+                else:
+                    parts.append(it.get("title"))
+            return "\n".join(parts).strip()
+
+        # Build fields using available data (prefer linked info blocks, else fallbacks)
+        certificates = "\n".join(
+            [f"{i['title']}: {i['description']}" if i['description'] else i['title'] for i in sections.get("certificates", [])]
+        ).strip()
+
+        experiences = join_items(sections.get("experiences", []) or sections.get("experience", []))
+
+        soft_skills = join_items(sections.get("soft_skills", []) or sections.get("personal_skills", []))
+
+        # Tools and certificates combined
+        tools_section = sections.get("tools", []) + sections.get("tools_and_certificates", [])
+        tools_and_certificates_text = join_items(tools_section) or certificates or join_items(category_reqs)
+
+        # Technical skills: prefer explicit technical_skills section; otherwise fall back to category requirements
+        tech_block = sections.get("technical_skills", [])
+        if tech_block:
+            tech_title = tech_block[0].get("title") or job_row.job_title
+            tech_requirements = join_items(tech_block)
+            tech_skills = " ".join([t.get("title") for t in tech_block if t.get("title")])
+        else:
+            tech_title = job_row.job_title
+            # heuristically select technical-like req titles from category_reqs
+            tech_candidates = [r for r in category_reqs if any(k in r.get("title", "").lower() for k in ("php","python","java","mysql","docker","aws","rest","api","laravel","react","skill"))]
+            if not tech_candidates:
+                tech_candidates = category_reqs
+            tech_requirements = join_items(tech_candidates)
+            tech_skills = " ".join([r.get("title") for r in tech_candidates])
+
+        technical_skills = {
+            "title": tech_title,
+            "requirements": tech_requirements,
+            "skills": tech_skills,
+        }
+
+        similarity = {"title": technical_skills["title"], "requirements": technical_skills["requirements"]}
+
+        jd_full = {
+            "certificates": certificates or tools_and_certificates_text or "",
+            "experiences": experiences or "",
+            "technical_skills": technical_skills,
+            "soft_skills": soft_skills or "",
+            "tools_and_certificates": {"requirements": tools_and_certificates_text},
+            "similarity": similarity,
+        }
+        return jd_full
+    finally:
+        if created_local:
+            try:
+                db.close()
+            except Exception:
+                pass
 
 def get_user_id_from_request() -> int:
     """
@@ -800,7 +969,8 @@ def get_job_detail(
                     job_description_info,
                     information_for_job.c.id == job_description_info.c.info_id
                 )
-                .where(job_description_info.c.jd_id == job_id
+                .where(
+                    job_description_info.c.jd_id == job_id
                 )
                 .order_by(
                     job_description_info.c.sort_order.asc()
@@ -887,7 +1057,6 @@ def get_job_detail(
             status_code=500,
             detail=f"Error fetching job details: {str(e)}"
         )
-
 @router.get("/categories/list")
 def get_categories(db: Session = Depends(get_db)):
     """

@@ -1,40 +1,13 @@
-"""Education scoring with a safe fallback when heavy ML packages are missing.
-
-If `sentence_transformers` (and `sklearn`) are available we use semantic
-embeddings; otherwise we fall back to lightweight rule- and token-overlap
-heuristics so the server can start without the heavy dependencies.
-"""
-
-try:
-    from sentence_transformers import SentenceTransformer
-    from sklearn.metrics.pairwise import cosine_similarity
-    import numpy as np
-    ST_AVAILABLE = True
-except Exception:
-    SentenceTransformer = None
-    cosine_similarity = None
-    np = None
-    ST_AVAILABLE = False
-
+from sklearn.metrics.pairwise import cosine_similarity
 import re
 from functools import lru_cache
 from typing import List, Tuple
-import logging
+from backend.src.ai import manager as ai_manager
 
 
-model_name: str = "sentence-transformers/LaBSE"
-if ST_AVAILABLE:
-    # Load model once when available
-    try:
-        model = SentenceTransformer(model_name)
-    except Exception:
-        logging.exception("Failed to load SentenceTransformer model; disabling semantic scoring")
-        model = None
-        ST_AVAILABLE = False
-else:
-    model = None
+"""Tối ưu bằng cách cache model và embeddings (model được quản lý trong ai.manager)"""
 
-# Compile regex once
+# ✅ Compile regex một lần
 clean_pattern = re.compile(r"[^\w\s]")
 
 # Rule-based degrees
@@ -78,17 +51,8 @@ field_list = [
     "sales",
 ]
 
-if ST_AVAILABLE and model is not None:
-    # Pre-compute embeddings of all fields
-    field_embeddings = model.encode(
-        field_list,
-        batch_size=32,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-    )
-else:
-    field_embeddings = None
-
+# Pre-compute và cache embeddings của tất cả fields via ai_manager
+field_embeddings = ai_manager.get_embeddings(field_list, batch_size=32)
 
 @lru_cache(maxsize=1000)
 def clean_text(text: str) -> str:
@@ -105,28 +69,16 @@ def generate_relevant_keywords(
     """
     jd_text = clean_text(jd_text)
 
-    # Preferred path: semantic similarity using embeddings
-    if ST_AVAILABLE and model is not None and field_embeddings is not None:
-        jd_emb = model.encode([jd_text], convert_to_numpy=True)[0]
-        similarities = cosine_similarity([jd_emb], field_embeddings)[0]
-        keywords = []
-        for field, sim in zip(field_list, similarities):
-            if sim >= threshold:
-                keywords.append(field)
-                logging.debug("Matched field: %s (similarity=%s)", field, sim)
-        return keywords
+    # ✅ Encode JD một lần via ai_manager
+    jd_emb = ai_manager.get_embeddings([jd_text], batch_size=32)[0]
 
-    # Fallback: token/substring matching
+    # ✅ Tính similarity với tất cả fields cùng lúc (vectorized)
+    similarities = cosine_similarity([jd_emb], field_embeddings)[0]
+
+    # ✅ Filter và return
     keywords = []
-    tokens = set(jd_text.split())
-    for field in field_list:
-        f = field.lower()
-        if f in jd_text:
-            keywords.append(field)
-            continue
-        # word overlap heuristic
-        f_tokens = set(f.split())
-        if f_tokens and (len(f_tokens & tokens) / max(1, len(f_tokens)) >= 0.5):
+    for field, sim in zip(field_list, similarities):
+        if sim >= threshold:
             keywords.append(field)
     return keywords
 
@@ -151,23 +103,12 @@ def score_education_semantic(cv_text: str, target_description: str) -> float:
     """Semantic similarity scoring"""
     cv_text = clean_text(cv_text)
     target_description = clean_text(target_description)
-    # If embeddings are available, use them
-    if ST_AVAILABLE and model is not None:
-        try:
-            embeddings = model.encode([cv_text, target_description], convert_to_numpy=True)
-            sim = cosine_similarity([embeddings[0]], [embeddings[1]])[0][0]
-            return float(sim * 100)
-        except Exception:
-            logging.exception("Semantic scoring failed; falling back to token-overlap heuristic")
 
-    # Fallback: simple token-overlap similarity (0..100)
-    a = set(cv_text.split())
-    b = set(target_description.split())
-    if not a or not b:
-        return 0.0
-    inter = a & b
-    sim_ratio = len(inter) / max(len(a), len(b))
-    return float(sim_ratio * 100)
+    # ✅ Batch encode cả 2 texts cùng lúc via ai_manager
+    embeddings = ai_manager.get_embeddings([cv_text, target_description], batch_size=32)
+
+    sim = cosine_similarity([embeddings[0]], [embeddings[1]])[0][0]
+    return float(sim * 100)
 
 def score_education(
     cv_text: str,
